@@ -1,0 +1,208 @@
+import os
+import asyncio
+import yt_dlp
+import sqlite3
+from datetime import datetime, date, timedelta
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
+
+TOKEN = "YOUR_BOT_TOKEN"
+ADMIN_USER_ID = 7357356505
+DATABASE_NAME = 'mrmes_bot.db'
+MAX_FREE_REQUESTS = 5
+
+def get_db_connection():
+    conn = sqlite3.connect(DATABASE_NAME)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id BIGINT PRIMARY KEY,
+            is_pro BOOLEAN DEFAULT FALSE,
+            subscription_expires TIMESTAMP,
+            requests_today INT DEFAULT 0,
+            last_request DATE DEFAULT CURRENT_DATE
+        );
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS subscription_requests (
+            id TEXT PRIMARY KEY,
+            user_id BIGINT,
+            proof_file_id TEXT,
+            status TEXT DEFAULT 'pending',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
+
+    conn.commit()
+    conn.close()
+
+def get_user(user_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM users WHERE id = ?", (user_id,))
+    user = cursor.fetchone()
+    conn.close()
+    return user
+
+def create_user(user_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("INSERT INTO users (id) VALUES (?) RETURNING *", (user_id,))
+    user = cursor.fetchone()
+    conn.commit()
+    conn.close()
+    return user
+
+def update_user_request_count(user_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    today = date.today()
+    user = get_user(user_id)
+
+    if user and user['last_request'] != str(today):
+        cursor.execute("UPDATE users SET requests_today = 1, last_request = ? WHERE id = ?", (today, user_id))
+    else:
+        cursor.execute("UPDATE users SET requests_today = requests_today + 1 WHERE id = ?", (user_id,))
+
+    conn.commit()
+    conn.close()
+
+def is_pro_user(user_id):
+    user = get_user(user_id)
+
+    if user and user['is_pro'] and user['subscription_expires']:
+        if datetime.fromisoformat(user['subscription_expires']) > datetime.now():
+            return True
+
+    return False
+
+def get_remaining_requests(user_id):
+    user = get_user(user_id)
+
+    if not user:
+        return MAX_FREE_REQUESTS
+
+    today = date.today()
+
+    if user['last_request'] != str(today):
+        return MAX_FREE_REQUESTS
+
+    return MAX_FREE_REQUESTS - user['requests_today']
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+
+    user = get_user(user_id)
+
+    if not user:
+        user = create_user(user_id)
+
+    message = (
+        "مرحباً بك في MRMES Media AI 👑\n\n"
+        "أرسل رابط الفيديو وسيتم تحميله مباشرة."
+    )
+
+    await update.message.reply_text(message)
+
+
+async def download_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    user_id = update.effective_user.id
+
+    if not is_pro_user(user_id):
+
+        remaining = get_remaining_requests(user_id)
+
+        if remaining <= 0:
+            await update.message.reply_text(
+                "انتهت التحميلات المجانية اليوم.\n"
+                "استخدم /subscribe للاشتراك."
+            )
+            return
+
+        update_user_request_count(user_id)
+
+    url = update.message.text
+
+    if not url.startswith("http"):
+        return
+
+    status = await update.message.reply_text("جارى التحميل...")
+
+    ydl_opts = {
+        'format': 'best',
+        'outtmpl': 'downloads/%(title)s.%(ext)s',
+        'max_filesize': 50 * 1024 * 1024,
+    }
+
+    try:
+
+        if not os.path.exists("downloads"):
+            os.makedirs("downloads")
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+
+            info = ydl.extract_info(url, download=True)
+
+            filename = ydl.prepare_filename(info)
+
+        await status.edit_text("جارى الإرسال...")
+
+        with open(filename, 'rb') as video:
+            await update.message.reply_video(video)
+
+        os.remove(filename)
+
+    except Exception as e:
+
+        await status.edit_text(f"حدث خطأ:\n{e}")
+
+
+async def subscribe(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    await update.message.reply_text(
+        "للاشتراك:\n"
+        "1- ادفع الاشتراك\n"
+        "2- أرسل صورة إثبات الدفع"
+    )
+
+
+async def handle_proof(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    if update.message.photo:
+
+        await update.message.reply_text(
+            "تم استلام إثبات الدفع وسيتم مراجعته."
+        )
+
+
+if __name__ == "__main__":
+
+    init_db()
+
+    from telegram.request import HTTPXRequest
+
+    request = HTTPXRequest(connect_timeout=20, read_timeout=20)
+
+    app = ApplicationBuilder().token(TOKEN).request(request).build()
+
+    app.add_handler(CommandHandler("start", start))
+
+    app.add_handler(CommandHandler("subscribe", subscribe))
+
+    app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), download_video))
+
+    app.add_handler(MessageHandler(filters.PHOTO, handle_proof))
+
+    print("Bot Running...")
+
+    app.run_polling()
